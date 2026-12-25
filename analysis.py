@@ -1,28 +1,100 @@
-import sys
+"""Attrition pipeline: validate -> star schema -> SQL -> statistics -> Excel report.
+Run:  python analysis.py
+"""
+import sqlite3
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+import numpy as np
 import pandas as pd
-from common import bar_chart, run_sql
+from openpyxl.chart import BarChart, Reference
 
-df = pd.read_csv(HERE / "employees.csv")
-print(f"Rows: {len(df)} | Missing values: {df.isna().sum().sum()} | Duplicate IDs: {df.employee_id.duplicated().sum()}")
+HERE = Path(__file__).resolve().parent
 
-df["left"] = (df.attrition == "Yes").astype(int)
-df["tenure_group"] = pd.cut(df.tenure_years, [-1, 1, 5, 10, 100], labels=["0-1 yrs", "2-5 yrs", "6-10 yrs", "11+ yrs"]).astype(str)
-df["income_group"] = pd.cut(df.monthly_income, [0, 44999, 80000, 10**9], labels=["Below 45k", "45k-80k", "Above 80k"]).astype(str)
 
-print("\n== KPIs ==")
-print(f"Employees: {len(df):,}")
-print(f"Leavers: {df.left.sum():,}")
-print(f"Attrition rate: {df.left.mean():.1%}")
+def load_and_validate(path):
+    """Read the CSV and stop with a clear message if the data is bad."""
+    df = pd.read_csv(path)
+    checks = {
+        "no missing values": not df.isna().any().any(),
+        "unique employee IDs": df.employee_id.is_unique,
+        "valid satisfaction score": df.job_satisfaction.between(1, 4).all(),
+        "positive income": (df.monthly_income > 0).all(),
+        "attrition is Yes or No": df.attrition.isin(["Yes", "No"]).all(),
+    }
+    failed = [name for name, ok in checks.items() if not ok]
+    if failed:
+        raise ValueError(f"Data checks failed: {', '.join(failed)}")
+    print(f"Data checks passed ({len(df):,} rows)")
+    return df
 
-run_sql(df, "employees", HERE / "queries.sql")
 
-charts = HERE / "charts"
-orders = {"tenure_group": ["0-1 yrs", "2-5 yrs", "6-10 yrs", "11+ yrs"],
-          "income_group": ["Below 45k", "45k-80k", "Above 80k"]}
-for column, order in orders.items():
-    name = column.split("_")[0]
-    bar_chart(df.groupby(column).left.mean().reindex(order) * 100, f"Attrition by {name} group", "Attrition %", charts / f"attrition_by_{name}.png")
+def build_database(df):
+    con = sqlite3.connect(":memory:")
+    df.to_sql("raw_employees", con, index=False)
+    con.executescript((HERE / "sql" / "schema.sql").read_text(encoding="utf-8"))
+    return con
+
+
+def run_queries(con):
+    """Return {name: DataFrame} for every '-- name:' block in queries.sql."""
+    text = (HERE / "sql" / "queries.sql").read_text(encoding="utf-8")
+    results = {}
+    for block in text.split("-- name:")[1:]:
+        name, query = block.split("\n", 1)
+        results[name.strip()] = pd.read_sql_query(query, con)
+    return results
+
+
+def permutation_test(a, b, rounds=5000, seed=1):
+    """Two-sided p-value for the difference in means between two groups."""
+    rng = np.random.default_rng(seed)
+    observed = abs(a.mean() - b.mean())
+    pooled = np.concatenate([a, b])
+    extreme = 0
+    for _ in range(rounds):
+        rng.shuffle(pooled)
+        extreme += abs(pooled[:len(a)].mean() - pooled[len(a):].mean()) >= observed
+    return (extreme + 1) / (rounds + 1)
+
+
+def export_excel(results, path):
+    with pd.ExcelWriter(path, engine="openpyxl") as writer:
+        for name, table in results.items():
+            table.to_excel(writer, sheet_name=name, index=False)
+            sheet = writer.sheets[name]
+            for column in sheet.columns:
+                sheet.column_dimensions[column[0].column_letter].width = 18
+        sheet = writer.sheets["department_scorecard"]
+        rows = len(results["department_scorecard"]) + 1
+        chart = BarChart()
+        chart.title = "Attrition % by department"
+        chart.add_data(Reference(sheet, min_col=4, min_row=1, max_row=rows), titles_from_data=True)
+        chart.set_categories(Reference(sheet, min_col=1, min_row=2, max_row=rows))
+        chart.x_axis.delete = chart.y_axis.delete = False
+        sheet.add_chart(chart, "J2")
+
+
+def main():
+    df = load_and_validate(HERE / "employees.csv")
+    con = build_database(df)
+    results = run_queries(con)
+    for name, table in results.items():
+        print(f"\n== {name} ==\n{table.to_string(index=False)}")
+
+    left = (df.attrition == "Yes").astype(float)
+    print(f"\nOverall attrition: {left.mean():.1%}")
+    for label, mask in [("New joiners (0-1 yrs) vs others", df.tenure_years <= 1),
+                        ("Satisfaction 1 vs others", df.job_satisfaction == 1),
+                        ("Income below 45k vs others", df.monthly_income < 45000)]:
+        a, b = left[mask].to_numpy(), left[~mask].to_numpy()
+        p = permutation_test(a, b)
+        verdict = "significant" if p < 0.05 else "not significant"
+        print(f"{label}: {a.mean():.1%} vs {b.mean():.1%} | p = {p:.4f} ({verdict} at 5%)")
+
+    export_excel(results, HERE / "employees_report.xlsx")
+    con.close()
+    print("\nSaved employees_report.xlsx")
+
+
+if __name__ == "__main__":
+    main()
